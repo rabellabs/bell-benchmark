@@ -1,0 +1,799 @@
+From e8390ae8f5b834a7e4e19315d5349afe04e66f53 Mon Sep 17 00:00:00 2001
+From: Joe Schwab <jjschwab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 05:55:01 +0000
+Subject: [PATCH] Bell as a third speculative-generation trigger (opt-in,
+ fail-open)
+
+speculative_generation.bell starts a speculative attempt on Bell's guess at the
+whole turn, made from the STT partials while the caller is still speaking.
+The attempt is held and confirmed like the Smart Turn and Flux eager ones.
+Off by default; with it off nothing changes. Its attempts have their own
+max_retries budget and never replace the STT's own attempt.
+---
+ python/tests/voice/test_bell.py | 253 ++++++++++++++++++++++++
+ python/timbal/voice/bell.py     | 335 ++++++++++++++++++++++++++++++++
+ python/timbal/voice/config.py   |  22 +++
+ python/timbal/voice/session.py  |  48 ++++-
+ 4 files changed, 653 insertions(+), 5 deletions(-)
+ create mode 100644 python/tests/voice/test_bell.py
+ create mode 100644 python/timbal/voice/bell.py
+
+diff --git a/python/tests/voice/test_bell.py b/python/tests/voice/test_bell.py
+new file mode 100644
+index 00000000..2cefb433
+--- /dev/null
++++ b/python/tests/voice/test_bell.py
+@@ -0,0 +1,253 @@
++# ruff: noqa: ARG002
++"""Bell as a speculative-generation trigger: a guess starts an attempt, the commit confirms or discards it, and every
++failure of the API leaves the session as it is without Bell. The API is a local fake on the conversation contract."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import socket
++from contextlib import asynccontextmanager
++
++import pytest
++from timbal import Agent
++from timbal.core.test_model import TestModel
++from timbal.voice import SpeculativeGeneration, TranscriptEvent, VoiceSession
++from timbal.voice.bell import api_words, guess_on_course
++from timbal.voice.config import BellTrigger
++
++from .test_speculative import ScriptedSTT, ScriptedTTS, _Drive, _session, _until
++
++
++class _SlowModel(TestModel):
++    """A model whose answer takes a moment, as a real one does."""
++
++    async def stream(self, messages, output_model=None, **kwargs):
++        await asyncio.sleep(0.5)
++        async for item in super().stream(messages, output_model=output_model, **kwargs):
++            yield item
++
++
++class FakeBell:
++    """The conversation endpoint: ``ready`` to a hello, a scripted guess to a ``heard``."""
++
++    def __init__(self, guesses: dict[str, str] | None = None, *, refuse: int | None = None) -> None:
++        self.guesses = guesses or {}
++        self.refuse = refuse
++        self.hellos: list[dict] = []
++        self.messages: list[dict] = []
++        self.headers: list[str | None] = []
++        self.url = ""
++
++    async def _handler(self, ws) -> None:
++        self.headers.append(ws.request.headers.get("Authorization"))
++        hello = json.loads(await ws.recv())
++        self.hellos.append(hello)
++        if self.refuse is not None:
++            await ws.send(json.dumps({"type": "error", "status": self.refuse, "error": "refused"}))
++            await ws.close()
++            return
++        await ws.send(json.dumps({"type": "ready", "v": 3}))
++        async for raw in ws:
++            m = json.loads(raw)
++            self.messages.append(m)
++            if m.get("type") == "heard" and m["text"] in self.guesses:
++                await ws.send(
++                    json.dumps({"type": "guess", "text": self.guesses[m["text"]], "heard": m["text"], "chance": 0.9})
++                )
++
++    @asynccontextmanager
++    async def running(self):
++        from websockets.asyncio.server import serve
++
++        async with serve(self._handler, "127.0.0.1", 0) as server:
++            port = server.sockets[0].getsockname()[1]
++            self.url = f"ws://127.0.0.1:{port}"
++            yield self
++
++
++def _bell_session(url: str, responses: list, **bell):
++    spec = SpeculativeGeneration(enabled=True, bell=BellTrigger(enabled=True, url=url, **bell))
++    return _session(responses, speculative=spec)
++
++
++@pytest.fixture
++def key(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("RABEL_API_KEY", "test-key")
++
++
++async def _ready(session) -> None:
++    await _until(lambda: session._bell is not None and session._bell._ready, timeout=5.0)
++
++
++class TestWords:
++    def test_api_words(self) -> None:
++        assert api_words("Hi. My name's E-mail 王五") == ("hi", "my", "names", "email", "王", "五")
++
++    def test_on_course(self) -> None:
++        assert guess_on_course("I want to check my balance.", "I want to check")
++        assert not guess_on_course("I want to check my balance.", "I want to close")
++        assert not guess_on_course("I want to check.", "I want to check my balance")
++        assert not guess_on_course("I want to check.", "")
++
++
++class TestBellOff:
++    def test_off_by_default(self) -> None:
++        assert SpeculativeGeneration().bell.enabled is False
++        assert SpeculativeGeneration(enabled=True).bell.enabled is False
++        session, *_ = _session(["Hi."])
++        assert session._bell is None
++
++    def test_needs_speculation_on(self) -> None:
++        spec = SpeculativeGeneration(enabled=False, bell=BellTrigger(enabled=True))
++        session, *_ = _session(["Hi."], speculative=spec)
++        assert session._bell is None
++
++    async def test_no_key_runs_as_without_bell(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        monkeypatch.delenv("RABEL_API_KEY", raising=False)
++        session, stt, _tts, model = _bell_session("ws://127.0.0.1:9", ["Sure."])
++        async with _Drive(session, stt) as drive:
++            await stt.inject(TranscriptEvent(type="partial", text="check my"))
++            await stt.inject(TranscriptEvent(type="committed", text="check my balance"))
++            await _until(lambda: drive.audio())
++        assert model.call_count == 1
++        assert session.speculative_generations_started == 0
++        assert session._bell.stats.failures == {"no_key": 1}
++
++
++class TestBellGuess:
++    async def test_right_guess_starts_early_and_confirms(self, key: None) -> None:
++        fake = FakeBell({"I want to check": "i want to check my balance"})
++        async with fake.running():
++            session, stt, tts, model = _bell_session(fake.url, ["Your balance is fine."], learn=False)
++            async with _Drive(session, stt) as drive:
++                await _ready(session)
++                await stt.inject(TranscriptEvent(type="partial", text="I want to check"))
++                await _until(lambda: model.call_count == 1)
++                await stt.inject(TranscriptEvent(type="partial", text="I want to check my"))
++                await asyncio.sleep(0.05)
++                assert drive.audio() == []  # held until the commit
++                assert session.speculative_generations_discarded == 0
++                await stt.inject(TranscriptEvent(type="committed", text="I want to check my balance."))
++                await _until(lambda: drive.audio())
++        assert model.call_count == 1
++        assert session.speculative_generations_started == 1
++        assert session.speculative_generations_discarded == 0
++        assert session.transcript[0].text == "I want to check my balance."
++        assert fake.headers == ["Bearer test-key"]
++        assert fake.hellos[0]["v"] == 3 and fake.hellos[0]["learn"] is False and fake.hellos[0]["host"] == "timbal"
++        kinds = [m["type"] for m in fake.messages]
++        assert kinds[:2] == ["heard", "heard"] and "end_of_turn" in kinds
++
++    async def test_wrong_guess_is_discarded_and_never_heard(self, key: None) -> None:
++        def reply(messages):
++            return "Closing it." if "close" in messages[-1].collect_text() else "Your balance."
++
++        fake = FakeBell({"I want to": "i want to check my balance"})
++        async with fake.running():
++            session, stt, _tts, model = _bell_session(fake.url, [])
++            model.handler = reply
++            model.responses = None
++            async with _Drive(session, stt) as drive:
++                await _ready(session)
++                await stt.inject(TranscriptEvent(type="partial", text="I want to"))
++                await _until(lambda: model.call_count == 1)
++                await stt.inject(TranscriptEvent(type="partial", text="I want to close"))
++                await _until(lambda: session.speculative_generations_discarded == 1)
++                await stt.inject(TranscriptEvent(type="committed", text="I want to close my account."))
++                await _until(lambda: "Closing" in drive.assistant_text())
++        assert model.call_count == 2
++        assert "balance" not in drive.assistant_text()
++
++    async def test_guess_never_replaces_the_stts_own_attempt(self, key: None) -> None:
++        fake = FakeBell({"book a table": "book a table for four"})
++        async with fake.running():
++            session, stt, _tts, model = _bell_session(fake.url, ["Done."])
++            async with _Drive(session, stt) as drive:
++                await _ready(session)
++                await stt.inject(TranscriptEvent(type="eager", text="book a table"))
++                await _until(lambda: model.call_count == 1)
++                await stt.inject(TranscriptEvent(type="partial", text="book a table"))
++                await _until(lambda: session._bell.stats.guesses_received == 1)
++                await asyncio.sleep(0.05)
++                assert session._speculative_attempt.source == "eager_eot"
++                await stt.inject(TranscriptEvent(type="committed", text="book a table"))
++                await _until(lambda: drive.audio())
++        assert session.speculative_generations_started == 1
++
++    async def test_bell_attempts_leave_the_stts_retry_budget(self, key: None) -> None:
++        fake = FakeBell({"a": "a b", "a c": "a c d", "a c e": "a c e f"})
++        async with fake.running():
++            session, stt, _tts, model = _bell_session(fake.url, ["Ok."] * 6)
++            async with _Drive(session, stt) as drive:
++                await _ready(session)
++                for heard in ("a", "a c", "a c e"):
++                    await stt.inject(TranscriptEvent(type="partial", text=heard))
++                    await _until(lambda h=heard: session._bell.stats.guesses_used >= ("a", "a c", "a c e").index(h) + 1)
++                await _until(lambda: session.speculative_generations_started == 3)
++                assert session._speculative_attempts == 0
++                await stt.inject(TranscriptEvent(type="eager", text="a c e g"))
++                await _until(lambda: session.speculative_generations_started == 4)
++                await stt.inject(TranscriptEvent(type="committed", text="a c e g"))
++                await _until(lambda: drive.audio())
++
++
++class TestBellFailsOpen:
++    async def test_refused_key_stops_bell_and_the_call_goes_on(self, key: None) -> None:
++        fake = FakeBell(refuse=401)
++        async with fake.running():
++            session, stt, _tts, model = _bell_session(fake.url, ["Sure."])
++            async with _Drive(session, stt) as drive:
++                await _until(lambda: "refused_401" in session._bell.stats.failures, timeout=5.0)
++                await stt.inject(TranscriptEvent(type="partial", text="check my"))
++                await stt.inject(TranscriptEvent(type="committed", text="check my balance"))
++                await _until(lambda: drive.audio())
++                await asyncio.sleep(1.2)
++        assert len(fake.hellos) == 1  # not retried
++        assert model.call_count == 1
++        assert session.speculative_generations_started == 0
++
++    async def test_unreachable_api_changes_nothing(self, key: None) -> None:
++        with socket.socket() as s:
++            s.bind(("127.0.0.1", 0))
++            port = s.getsockname()[1]  # closed again: nothing listens there
++        session, stt, _tts, model = _bell_session(f"ws://127.0.0.1:{port}", ["Sure."])
++        async with _Drive(session, stt) as drive:
++            await _until(lambda: "down" in session._bell.stats.failures, timeout=5.0)
++            await stt.inject(TranscriptEvent(type="eager", text="check my balance"))
++            await _until(lambda: model.call_count == 1)
++            await stt.inject(TranscriptEvent(type="committed", text="check my balance"))
++            await _until(lambda: drive.audio())
++        assert session.speculative_generations_started == 1
++        assert session.speculative_generations_discarded == 0
++
++
++class TestBellDuringABargeIn:
++    async def test_no_guess_starts_while_interrupt_stops_the_last_reply(self, key: None) -> None:
++        def reply(messages):
++            return "Nine to five." if "hours" in messages[-1].collect_text() else "Hello, John."
++
++        fake = FakeBell()
++        async with fake.running():
++            spec = SpeculativeGeneration(enabled=True, bell=BellTrigger(enabled=True, url=fake.url))
++            agent = Agent(name="bell_voice", model=_SlowModel(handler=reply))
++            stt = ScriptedSTT()
++            session = VoiceSession(
++                agent=agent, stt=stt, tts=ScriptedTTS(), turn_detector="heuristic", speculative_generation=spec
++            )
++            async with _Drive(session, stt) as drive:
++                await _ready(session)
++                await stt.inject(TranscriptEvent(type="committed", text="My name is John."))
++                await _until(lambda: session._current_turn_task is not None and not session._current_turn_task.done())
++                reply_task = session._current_turn_task
++                # Where interrupt() stands while it stops that reply: cancel set, the reply's task not done yet.
++                session._is_speaking = False
++                session._cancel_turn.set()
++                session._latest_partial_text = "and what"
++                await session._on_bell_guess("and what are the branch hours")
++                assert session.speculative_generations_started == 0
++                assert session._current_turn_task is reply_task
++                assert session._cancel_turn.is_set()
++                await session.interrupt()
++                await stt.inject(TranscriptEvent(type="committed", text="and what are the branch hours"))
++                await _until(lambda: "Nine to five" in drive.assistant_text(), timeout=10.0)
+diff --git a/python/timbal/voice/bell.py b/python/timbal/voice/bell.py
+new file mode 100644
+index 00000000..d912aecd
+--- /dev/null
++++ b/python/timbal/voice/bell.py
+@@ -0,0 +1,335 @@
++"""Bell (Rabel Labs) as a trigger for speculative generation.
++
++Bell reads the caller's words as the STT streams them and, while the caller is still speaking, sends a guess at the
++whole turn. A guess starts a speculative attempt on the guessed words, beside the Smart Turn and Flux eager triggers
++(:mod:`timbal.voice.speculative`). Nothing else changes: the attempt's audio stays held, and it plays only when the
++committed transcript is equivalent to the guess (``transcripts_equivalent``). A wrong guess is discarded like any other
++attempt, so it costs one model call and nothing the caller hears.
++
++Opt-in: ``SpeculativeGeneration(enabled=True, bell={"enabled": True})`` and a Rabel API key in ``RABEL_API_KEY``.
++Fail-open: with no key, the API unreachable, slow, refusing or closing, Bell sends no guess and the session behaves
++exactly as without it. Each kind of failure logs one warning per call.
++
++The wire is Rabel's conversation contract (version 3): ``hello`` then ``ready``; ``heard`` for each partial and
++``end_of_turn`` for each committed transcript; ``guess`` back from the API.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import os
++import re
++import time
++import unicodedata
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass, field
++from typing import Any
++
++import structlog
++
++from .config import BellTrigger
++
++logger = structlog.get_logger("timbal.voice.bell")
++
++__all__ = ["BellPredictor", "BellStats", "guess_on_course"]
++
++RABEL_API_URL = "wss://api.rabellabs.com/v1/conversation"
++# A refusal that retrying cannot change ends Bell for the call; anything else is retried on the back-off.
++_STOP_STATUSES = {400, 401, 402, 404, 409}
++_BACKOFF = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
++
++# The API's word split: words split on whitespace, a character of a script written without spaces is a word of its
++# own, punctuation (also inside a word) is dropped, words are casefolded.
++_UNSPACED = re.compile(r"[぀-ヿ㐀-䶿一-鿿฀-๿]")
++_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~±—‘’“”…")
++
++
++def _is_punct(ch: str) -> bool:
++    return ch in _PUNCT or unicodedata.category(ch).startswith("P")
++
++
++def api_words(text: str) -> tuple[str, ...]:
++    words: list[str] = []
++
++    def add(a: int, b: int) -> None:
++        w = "".join(c for c in text[a:b] if not _is_punct(c))
++        if w:
++            words.append(w.casefold())
++
++    start = 0
++    for pos, ch in enumerate(text):
++        if ch.isspace():
++            add(start, pos)
++            start = pos + 1
++        elif _UNSPACED.match(ch):
++            add(start, pos)
++            add(pos, pos + 1)
++            start = pos + 1
++    add(start, len(text))
++    return tuple(words)
++
++
++def guess_on_course(guess: str, heard: str) -> bool:
++    """The caller's words so far are the start of ``guess``: the guess still stands."""
++    g, h = api_words(guess), api_words(heard)
++    return bool(h) and len(h) <= len(g) and g[: len(h)] == h
++
++
++class _CallForm:
++    """How this call's STT writes each word in its committed transcripts, so a guess is written the same way
++    ("$500", "e-mail") and can be equivalent to the transcript that confirms it."""
++
++    def __init__(self) -> None:
++        self._surface: dict[str, str] = {}
++
++    def final(self, text: str) -> None:
++        for k, tok in enumerate(text.split()):
++            w = api_words(tok)
++            if len(w) != 1 or k == 0:  # the first word's capital may be the sentence's
++                continue
++            a, b = 0, len(tok)
++            while a < b and unicodedata.category(tok[a]).startswith("P"):
++                a += 1
++            while b > a and unicodedata.category(tok[b - 1]).startswith("P"):
++                b -= 1
++            self._surface[w[0]] = tok[a:b]
++
++    def written(self, shown: str, added: tuple[str, ...]) -> str:
++        out = shown.strip()
++        for w in added:
++            word = self._surface.get(w, w)
++            if out and not (_UNSPACED.match(out[-1]) and _UNSPACED.match(word[:1])):
++                out += " "
++            out += word
++        return out
++
++
++@dataclass
++class BellStats:
++    """Counts for one call (numbers only, no words)."""
++
++    conversations: int = 0
++    turns_sent: int = 0
++    guesses_received: int = 0
++    guesses_used: int = 0
++    guesses_dropped: int = 0
++    failures: dict[str, int] = field(default_factory=dict)
++
++
++@dataclass
++class _Turn:
++    heard: str = ""
++    sent_at: dict[str, float] = field(default_factory=dict)
++    conv: Any = None
++
++
++class BellPredictor:
++    """One call's conversation with Bell. Never raises into the session: every failure is logged and Bell goes quiet."""
++
++    def __init__(
++        self,
++        config: BellTrigger,
++        *,
++        on_guess: Callable[[str], Awaitable[None]],
++        api_key: str | None = None,
++        host_version: str = "",
++    ) -> None:
++        self.config = config
++        self._on_guess = on_guess
++        self._api_key = api_key if api_key is not None else os.environ.get("RABEL_API_KEY", "")
++        url = (config.url or os.environ.get("RABEL_API_URL") or RABEL_API_URL).rstrip("/")
++        url = re.sub(r"^http", "ws", url)
++        self._url = url if url.endswith("/v1/conversation") else url + "/v1/conversation"
++        self._host_version = host_version
++        self._ws: Any = None
++        self._ready = False
++        self._task: asyncio.Task[None] | None = None
++        self._closed = False
++        self._turn: _Turn | None = None
++        self._form = _CallForm()
++        self.stats = BellStats()
++
++    # -- the session's side ------------------------------------------------
++
++    def start(self) -> None:
++        if self._task is not None or self._closed:
++            return
++        if not self._api_key:
++            self._failure("no_key", "no RABEL_API_KEY; Bell is off for this call")
++            return
++        self._task = asyncio.create_task(self._run(), name="bell-conversation")
++
++    def heard(self, text: str) -> None:
++        """A partial transcript of the turn in progress."""
++        if self._turn is None:
++            # A turn goes to Bell only if its first words do: a conversation opened mid-turn waits for the next one.
++            self._turn = _Turn(conv=self._ws if self._ready else None)
++            if self._turn.conv is not None:
++                self.stats.turns_sent += 1
++        turn = self._turn
++        turn.heard = text
++        if turn.conv is not None and turn.conv is self._ws:
++            turn.sent_at.setdefault(text, time.monotonic())
++            self._send({"type": "heard", "text": text})
++
++    def end_of_turn(self, text: str) -> None:
++        """A committed transcript: the turn's final words, which Bell learns from (``learn``)."""
++        with contextlib.suppress(Exception):
++            self._form.final(text)
++        turn, self._turn = self._turn, None
++        if turn is None and self._ready:  # a turn of finals only
++            turn = _Turn(conv=self._ws)
++            self.stats.turns_sent += 1
++        if turn is not None and turn.conv is not None and turn.conv is self._ws:
++            self._send({"type": "end_of_turn", "text": text})
++
++    async def close(self) -> None:
++        self._closed = True
++        ws, self._ws, self._ready = self._ws, None, False
++        if ws is not None:
++            with contextlib.suppress(Exception):
++                await asyncio.wait_for(ws.close(), 1.0)
++        task, self._task = self._task, None
++        if task is not None and not task.done():
++            task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++        if self.stats.turns_sent:
++            logger.info(
++                "bell_call_summary",
++                turns=self.stats.turns_sent,
++                guesses=self.stats.guesses_received,
++                used=self.stats.guesses_used,
++                dropped=self.stats.guesses_dropped,
++            )
++
++    # -- the conversation --------------------------------------------------
++
++    def _send(self, message: dict[str, Any]) -> None:
++        ws = self._ws
++        if ws is None:
++            return
++        task = asyncio.create_task(self._send_now(ws, json.dumps(message)))
++        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
++
++    async def _send_now(self, ws: Any, data: str) -> None:
++        try:
++            await ws.send(data)
++        except Exception as e:  # noqa: BLE001
++            self._failure("send", f"Bell's connection failed ({type(e).__name__}); going on without Bell")
++
++    def _hello(self) -> dict[str, Any]:
++        return {
++            "type": "hello",
++            "v": 3,
++            "agent": self.config.agent,
++            "learn": self.config.learn,
++            "host": "timbal",
++            "host_version": self._host_version,
++            "hookup": "timbal",
++        }
++
++    async def _run(self) -> None:
++        from websockets.asyncio.client import connect as ws_connect
++        from websockets.exceptions import InvalidStatus
++
++        attempt = 0
++        while not self._closed:
++            delay = _BACKOFF[min(attempt, len(_BACKOFF) - 1)]
++            ws = None
++            try:
++                ws = await asyncio.wait_for(
++                    ws_connect(
++                        self._url,
++                        additional_headers={"Authorization": f"Bearer {self._api_key}"},
++                        open_timeout=None,
++                        ping_interval=5.0,
++                        ping_timeout=15.0,
++                        close_timeout=1.0,
++                        max_size=2**20,
++                    ),
++                    self.config.connect_timeout,
++                )
++                await ws.send(json.dumps(self._hello()))
++                ready = json.loads(await asyncio.wait_for(ws.recv(), self.config.connect_timeout))
++                if not isinstance(ready, dict) or ready.get("type") != "ready":
++                    status = ready.get("status") if isinstance(ready, dict) else None
++                    if status in _STOP_STATUSES:
++                        self._failure(f"refused_{status}", f"the Rabel API refused the call ({status}); Bell is off")
++                        return
++                    raise ValueError("no ready")
++            except InvalidStatus as e:
++                status = e.response.status_code
++                if status in _STOP_STATUSES:
++                    self._failure(f"refused_{status}", f"the Rabel API refused the call ({status}); Bell is off")
++                    return
++                self._failure(f"refused_{status}", f"the Rabel API answered {status}; retrying")
++            except Exception as e:  # noqa: BLE001 - down, slow, bad address
++                self._failure("down", f"could not reach the Rabel API ({type(e).__name__}); going on without Bell")
++            else:
++                self.stats.conversations += 1
++                self._ws, self._ready = ws, True
++                opened = time.monotonic()
++                await self._receive(ws)
++                if self._ws is ws:
++                    self._ws, self._ready = None, False
++                if time.monotonic() - opened > 30.0:
++                    attempt, delay = 0, 0.0
++            if ws is not None and self._ws is not ws:
++                with contextlib.suppress(Exception):
++                    await asyncio.wait_for(ws.close(), 0.5)
++            if self._closed:
++                return
++            attempt += 1
++            await asyncio.sleep(delay)
++
++    async def _receive(self, ws: Any) -> None:
++        try:
++            async for raw in ws:
++                try:
++                    m = json.loads(raw)
++                except ValueError:
++                    continue
++                if isinstance(m, dict) and m.get("type") == "guess":
++                    await self._guess(ws, m)
++        except Exception as e:  # noqa: BLE001
++            if not self._closed:
++                self._failure("closed", f"the Rabel API connection ended ({type(e).__name__}); going on without Bell")
++
++    async def _guess(self, ws: Any, m: dict[str, Any]) -> None:
++        self.stats.guesses_received += 1
++        text, heard = m.get("text"), m.get("heard")
++        turn = self._turn
++        if not isinstance(text, str) or not text.strip() or turn is None or turn.conv is not ws:
++            self.stats.guesses_dropped += 1  # unreadable, or its turn is over
++            return
++        sent_at = turn.sent_at.get(heard) if isinstance(heard, str) else None
++        if sent_at is not None and time.monotonic() - sent_at > self.config.answer_timeout:
++            self.stats.guesses_dropped += 1
++            self._failure("slow_answer", "a Bell guess came after answer_timeout; not used")
++            return
++        words = api_words(text)
++        for shown in (turn.heard, heard if isinstance(heard, str) else ""):
++            h = api_words(shown) if shown else ()
++            if h and words[: len(h)] == h:
++                text = self._form.written(shown, words[len(h) :])
++                break
++        else:
++            text = self._form.written("", words)
++        if not guess_on_course(text, turn.heard):
++            self.stats.guesses_dropped += 1  # the caller has already said something else
++            return
++        self.stats.guesses_used += 1
++        try:
++            await self._on_guess(text)
++        except Exception as e:  # noqa: BLE001
++            self._failure("internal", f"a Bell guess could not start ({type(e).__name__})")
++
++    def _failure(self, kind: str, message: str) -> None:
++        n = self.stats.failures.get(kind, 0)
++        self.stats.failures[kind] = n + 1
++        if n == 0:
++            logger.warning("bell_unavailable", kind=kind, detail=message)
++        else:
++            logger.debug("bell_unavailable", kind=kind, detail=message)
+diff --git a/python/timbal/voice/config.py b/python/timbal/voice/config.py
+index 43ad8faf..efd9e989 100644
+--- a/python/timbal/voice/config.py
++++ b/python/timbal/voice/config.py
+@@ -373,6 +373,25 @@ class RecordingConfig(BaseModel):
+     """Async callable invoked with the ``RecordingResult``. Python-only."""
+ 
+ 
++class BellTrigger(BaseModel):
++    """Bell (Rabel Labs): a speculative start on a guess at the caller's whole turn, made from the STT's partials
++    while the caller is still speaking. Off unless ``enabled``; needs ``RABEL_API_KEY``. Fail-open: no key or no
++    API means no guesses and no other change. See :mod:`timbal.voice.bell`."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    enabled: bool = False
++    agent: str = Field(default="default", pattern=r"^[a-z0-9_-]{1,64}$")
++    """The Bell agent that learns this line's callers (``demo-bank`` is a shared demonstration agent)."""
++    learn: bool = True
++    """False: this call teaches Bell nothing."""
++    url: str | None = None
++    """The conversation endpoint. Default ``RABEL_API_URL``, else Rabel's API."""
++    answer_timeout: float = Field(default=0.5, gt=0)
++    """A guess that arrives later than this after the words it answers is not used."""
++    connect_timeout: float = Field(default=2.0, gt=0)
++
++
+ class SpeculativeGeneration(BaseModel):
+     """Start the reply before the turn is confirmed. Off unless ``enabled``.
+ 
+@@ -401,6 +420,9 @@ class SpeculativeGeneration(BaseModel):
+     speculative reply. 0.5 is the model's complete/incomplete boundary.
+     A pause the text scorer calls incomplete does not start one, even above
+     this."""
++    bell: BellTrigger = Field(default_factory=BellTrigger)
++    """A third trigger: Bell's guess at the turn, before the caller stops. Its attempts have their own
++    ``max_retries`` budget, so they never use up the STT's."""
+ 
+ 
+ class VoiceEventsConfig(BaseModel):
+diff --git a/python/timbal/voice/session.py b/python/timbal/voice/session.py
+index 467f398b..31bd01bd 100644
+--- a/python/timbal/voice/session.py
++++ b/python/timbal/voice/session.py
+@@ -75,6 +75,7 @@ from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, Outp
+ from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
+ from ..types.message import Message
+ from ..utils import dump
++from .bell import BellPredictor, guess_on_course
+ from .config import (
+     DEFAULT_GREETING_SYSTEM_PROMPT,
+     DEFAULT_USER_IDLE_SYSTEM_PROMPT,
+@@ -779,6 +780,11 @@ class VoiceSession:
+         self.speculative_generations_started = 0
+         self.speculative_generations_discarded = 0
+         self._speculative_attempts = 0
++        # Bell (``speculative_generation.bell``): its own attempt budget, so it never spends the STT's.
++        self._bell_attempts = 0
++        self._bell: BellPredictor | None = None
++        if self.speculative_generation.enabled and self.speculative_generation.bell.enabled:
++            self._bell = BellPredictor(self.speculative_generation.bell, on_guess=self._on_bell_guess)
+         self._speculative_attempt: SpeculativeAttempt | None = None
+         self._speculative_gate: SpeculativeGate | None = None
+         self._audio_hold: AudioHold | None = None
+@@ -1767,6 +1773,8 @@ class VoiceSession:
+             self._maybe_start_greeting()
+ 
+             audio_task = asyncio.create_task(self._forward_audio(audio_in))
++            if self._bell is not None:
++                self._bell.start()
+             stt_task = asyncio.create_task(self._process_stt_events())
+             sweep_task = asyncio.create_task(self._sweep_stale_partials())
+             self._last_user_activity_at = time.monotonic()
+@@ -2779,12 +2787,18 @@ class VoiceSession:
+                     elif text:
+                         self._last_partial_at = self._event_stamp()
+                         self._latest_partial_text = text
++                        if self._bell is not None:
++                            self._bell.heard(text)
+                         if self._eou_predictor is not None:
+                             self._eou_predictor.note_partial(text)
+                         if self._partials_since_last_commit == 1:
+                             self._caller_speech_started_at = self._last_partial_at
+-                        if self._speculative_attempt is not None and not transcripts_equivalent(
+-                            self._speculative_attempt.text, text
++                        attempt = self._speculative_attempt
++                        if (
++                            attempt is not None
++                            and not transcripts_equivalent(attempt.text, text)
++                            # A Bell guess runs ahead of the words: it stands while they are its start.
++                            and not (attempt.source == "bell" and guess_on_course(attempt.text, text))
+                         ):
+                             # The caller kept going. Flux sends TurnResumed for
+                             # the same fact; this covers Smart Turn, where the
+@@ -2835,6 +2849,8 @@ class VoiceSession:
+                     elif self._predict_during_speech:
+                         await self._handle_provider_prediction(event)
+                 elif event.type == "committed" and event.text.strip():
++                    if self._bell is not None:
++                        self._bell.end_of_turn(event.text.strip())
+                     await self._handle_provider_commit(event.text.strip())
+         except asyncio.CancelledError:
+             return
+@@ -3216,6 +3232,7 @@ class VoiceSession:
+         self._last_commit_at = self._event_stamp()
+         # A confirmed real turn closes the speculative budget for this utterance.
+         self._speculative_attempts = 0
++        self._bell_attempts = 0
+         self._caller_speech_started_at = None
+         if replace_user_entry and self._transcript and self._transcript[-1].role == "user":
+             self._transcript[-1] = TranscriptEntry(role="user", text=final_text)
+@@ -3619,6 +3636,20 @@ class VoiceSession:
+             return
+         await self._maybe_start_speculative(text, source="smart_turn")
+ 
++    async def _on_bell_guess(self, text: str) -> None:
++        """Bell guessed the whole turn. Start a reply on the guess, unless another trigger's attempt is running."""
++        attempt = self._speculative_attempt
++        if attempt is not None and attempt.source != "bell":
++            return  # Smart Turn's or Flux's own early start stays: a guess never replaces it
++        task = self._current_turn_task
++        if self._cancel_turn.is_set() and task is not None and not task.done():
++            # interrupt() is still stopping the last reply (a barge-in): an attempt started now would become the
++            # current turn, clear the cancel, and interrupt() would wait on it instead.
++            return
++        if not guess_on_course(text, self._latest_partial_text):
++            return
++        await self._maybe_start_speculative(text, source="bell")
++
+     def _on_vad_speech_resume(self) -> None:
+         """VAD speech cancelled a pending endpoint: the pause was not the end."""
+         if self._speculative_attempt is None:
+@@ -3651,11 +3682,12 @@ class VoiceSession:
+             return
+         if self._speculative_attempt is not None and transcripts_equivalent(self._speculative_attempt.text, text):
+             return
+-        if self._speculative_attempts >= self.speculative_generation.max_retries:
++        attempts = self._bell_attempts if source == "bell" else self._speculative_attempts
++        if attempts >= self.speculative_generation.max_retries:
+             logger.info(
+                 "speculative_skipped",
+                 reason="max_retries",
+-                attempts=self._speculative_attempts,
++                attempts=attempts,
+                 text_preview=text[:80],
+             )
+             return
+@@ -3692,7 +3724,10 @@ class VoiceSession:
+         self._speculative_tts_stash = []
+         self._speculative_text_deltas = []
+         self._speculative_final_text = None
+-        self._speculative_attempts += 1
++        if source == "bell":
++            self._bell_attempts += 1
++        else:
++            self._speculative_attempts += 1
+         self.speculative_generations_started += 1
+         self._active_turn_user_text = text
+         self._cancel_turn.clear()
+@@ -3821,6 +3856,7 @@ class VoiceSession:
+         attempt.settled = True
+         self._speculative_attempt = None
+         self._speculative_attempts = 0
++        self._bell_attempts = 0
+         self._caller_speech_started_at = None
+         self._speculative_final_text = final_text
+         self._turn_vad_endpointed = vad_endpointed
+@@ -7305,6 +7341,8 @@ class VoiceSession:
+         return dropped
+ 
+     async def _cleanup(self) -> None:
++        if self._bell is not None:
++            await self._bell.close()
+         self._cancel_hold()
+         self._held_user_text = None
+         self._stop_event_watch()
+-- 
+2.43.0
+

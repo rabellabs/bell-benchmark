@@ -1,0 +1,68 @@
+{
+ "upstream_445c5571_bell_absent": {
+  "calls": 16,
+  "turns_timed": 72,
+  "p50": 1285,
+  "p50_ci": [
+   1181,
+   1398
+  ],
+  "p90": 3240,
+  "spec_started": 88,
+  "spec_discarded": 13,
+  "errors": 0,
+  "bell": null
+ },
+ "branch_bell_off": {
+  "calls": 16,
+  "turns_timed": 72,
+  "p50": 1377,
+  "p50_ci": [
+   1265,
+   1581
+  ],
+  "p90": 3454,
+  "spec_started": 85,
+  "spec_discarded": 9,
+  "errors": 0,
+  "bell": null
+ },
+ "branch_bell_off_earlier": {
+  "calls": 16,
+  "turns_timed": 72,
+  "p50": 1249,
+  "p50_ci": [
+   1122,
+   1592
+  ],
+  "p90": 2912,
+  "spec_started": 83,
+  "spec_discarded": 8,
+  "errors": 0,
+  "bell": null
+ },
+ "branch_bell_on_bad_key": {
+  "calls": 16,
+  "turns_timed": 72,
+  "p50": 1368,
+  "p50_ci": [
+   1255,
+   1492
+  ],
+  "p90": 2593,
+  "spec_started": 90,
+  "spec_discarded": 15,
+  "errors": 0,
+  "bell": {
+   "conversations": 0,
+   "turns_sent": 0,
+   "received": 0,
+   "used": 0,
+   "dropped": 0,
+   "failures": {
+    "refused_401": 1
+   }
+  }
+ },
+ "note": "16 calls (the first 16 of calls.json), 1 run each. upstream and branch_bell_off ran side by side; branch_bell_off_earlier and branch_bell_on_bad_key ran side by side 25 min earlier."
+}
